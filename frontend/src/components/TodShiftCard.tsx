@@ -1,3 +1,4 @@
+
 import type { TodShiftOpportunity } from "../api/client";
 import { ApplianceIcon } from "./ApplianceIcons";
 
@@ -7,7 +8,11 @@ interface Props {
   durationDays: number;
 }
 
-export function TodShiftCard({ opportunities, totalSaving, durationDays }: Props) {
+export function TodShiftCard({
+  opportunities,
+  totalSaving,
+  durationDays,
+}: Props) {
   if (opportunities.length === 0) return null;
 
   return (
@@ -16,19 +21,35 @@ export function TodShiftCard({ opportunities, totalSaving, durationDays }: Props
         <span className="tod-badge">Simulated</span>
         <h3>Time-of-day shift opportunity</h3>
       </div>
+
       <p className="tod-sub">
-        TNEB doesn't bill time-of-day pricing today, but if it did — shifting
-        these unattended loads to off-peak hours (11pm–6am) would save an
-        estimated <strong>₹{totalSaving.toFixed(2)}</strong> over{" "}
+        TNEB doesn't bill time-of-day pricing today, but if it did —
+        shifting these unattended loads to off-peak hours (11pm–6am)
+        would save an estimated{" "}
+        <strong>₹{totalSaving.toFixed(2)}</strong> over{" "}
         {durationDays} days.
       </p>
+
       <div className="tod-list">
-        {opportunities.map((o) => (
-          <div className="tod-row" key={o.category}>
-            <ApplianceIcon category={o.category} />
-            <span className="tod-label">{o.label}</span>
+        {opportunities.map((opportunity) => (
+          <div
+            className="tod-row"
+            key={opportunity.configuration_id}
+          >
+            <ApplianceIcon category={opportunity.category} />
+
+            <span className="tod-label">
+              {opportunity.label}
+              {opportunity.quantity > 1 &&
+                ` × ${opportunity.quantity}`}
+            </span>
+
             <span className="tod-saving">
-              −₹{(o.estimated_saving_per_day * durationDays).toFixed(2)}
+              −₹
+              {(
+                opportunity.estimated_saving_per_day *
+                durationDays
+              ).toFixed(2)}
             </span>
           </div>
         ))}

@@ -1,29 +1,28 @@
-"""Budget-constrained appliance-hours optimizer.
 
-Transparent, rule-based greedy search (not RL): every recommendation can be
-traced back to (a) the appliance's flexibility class, (b) its relative share
-of consumption, and (c) how much reduction is still needed to meet budget.
-This keeps the system explainable, which matters more for a household
-decision-support tool than squeezing out marginal accuracy from a black-box
-RL agent.
+"""Configuration-level budget-constrained appliance optimizer.
 
-Algorithm
----------
-1. Compute each selected appliance's projected daily energy/cost at its
-   current (default) usage hours.
-2. If total projected cost <= budget, no changes needed.
-3. Otherwise, repeatedly reduce hours on the appliance with the highest
-   (flexibility_weight * current_hours * avg_watts) score — i.e. prefer
-   cutting the most flexible, highest-draw appliance first — in small steps,
-   recomputing cost after each step, until the budget is met or every
-   appliance has hit its configured `min_hours`.
+Each selected appliance configuration is tracked independently, even when
+multiple configurations belong to the same appliance category.
 """
-from dataclasses import dataclass, field
 
-from app.core.config import APPLIANCE_CATALOG, FLEXIBILITY_WEIGHT, estimate_cost, settings
+from dataclasses import dataclass, field
+from uuid import uuid4
+
+from app.core.config import (
+    APPLIANCE_CATALOG,
+    FLEXIBILITY_WEIGHT,
+    estimate_cost,
+    settings,
+)
 from app.ml.models.appliance_model import ApplianceModel
 
 STEP_HOURS = 0.5
+MAX_OPTIMIZATION_STEPS = 2000
+
+# Policy for user-defined appliances.
+OTHER_FLEXIBILITY = "medium"
+OTHER_MIN_HOURS = 0.0
+OTHER_SHIFTABLE = False
 
 
 @dataclass
@@ -31,22 +30,30 @@ class ApplianceUsage:
     category: str
     hours_per_day: float
     specs: dict = field(default_factory=dict)
+    configuration_id: str = field(default_factory=lambda: str(uuid4()))
+    quantity: int = 1
+    custom_name: str | None = None
+    custom_watts: float | None = None
 
 
 @dataclass
 class ApplianceResult:
+    configuration_id: str
     category: str
     label: str
+    quantity: int
     original_hours: float
     recommended_hours: float
     daily_kwh: float
-    reduced: bool = field(default=False)
+    reduced: bool = False
 
 
 @dataclass
 class TodShiftOpportunity:
+    configuration_id: str
     category: str
     label: str
+    quantity: int
     daily_kwh: float
     estimated_saving: float
 
@@ -61,20 +68,207 @@ class OptimizationResult:
     budget: float
     budget_met: bool
     duration_days: int
-    tod_shift_opportunities: list[TodShiftOpportunity] = field(default_factory=list)
+    tod_shift_opportunities: list[TodShiftOpportunity] = field(
+        default_factory=list
+    )
     tod_total_saving: float = 0.0
 
 
-def _appliance_score(category: str, daily_kwh: float) -> float:
-    """
-    Cut-priority score: prefer trimming the most flexible appliance that is
-    also currently the biggest consumer. Uses each appliance's actual
-    spec-adjusted daily kWh (not nameplate wattage) so a user-specified 5-star
-    inverter AC correctly scores lower than a 3-star non-inverter one at the
-    same hours.
-    """
-    weight = FLEXIBILITY_WEIGHT[APPLIANCE_CATALOG[category]["flexibility"]]
+def _label_for(usage: ApplianceUsage) -> str:
+    """Return the display label for an appliance configuration."""
+
+    if usage.category == "other":
+        return (usage.custom_name or "Other appliance").strip()
+
+    return APPLIANCE_CATALOG[usage.category]["label"]
+
+
+def _minimum_hours(usage: ApplianceUsage) -> float:
+    """Return the minimum allowed daily usage for a configuration."""
+
+    if usage.category == "other":
+        return OTHER_MIN_HOURS
+
+    return float(APPLIANCE_CATALOG[usage.category]["min_hours"])
+
+
+def _flexibility(usage: ApplianceUsage) -> str:
+    """Return the optimization flexibility policy."""
+
+    if usage.category == "other":
+        return OTHER_FLEXIBILITY
+
+    return APPLIANCE_CATALOG[usage.category]["flexibility"]
+
+
+def _is_shiftable(usage: ApplianceUsage) -> bool:
+    """Return whether an appliance can participate in ToD shifting."""
+
+    if usage.category == "other":
+        return OTHER_SHIFTABLE
+
+    return bool(
+        APPLIANCE_CATALOG[usage.category].get("shiftable", False)
+    )
+
+
+def _validate_usages(usages: list[ApplianceUsage]) -> None:
+    """Validate appliance configurations before optimization."""
+
+    if not usages:
+        raise ValueError(
+            "At least one appliance configuration is required."
+        )
+
+    configuration_ids = [
+        usage.configuration_id for usage in usages
+    ]
+
+    if len(configuration_ids) != len(set(configuration_ids)):
+        raise ValueError(
+            "Every appliance configuration must have a unique ID."
+        )
+
+    for usage in usages:
+        if not usage.configuration_id:
+            raise ValueError(
+                "Every appliance configuration must have an ID."
+            )
+
+        if usage.category != "other" and usage.category not in APPLIANCE_CATALOG:
+            raise ValueError(
+                f"Unknown appliance category: {usage.category}"
+            )
+
+        if not isinstance(usage.quantity, int) or usage.quantity < 1:
+            raise ValueError(
+                "Appliance quantity must be a positive integer."
+            )
+
+        if not 0 <= usage.hours_per_day <= 24:
+            raise ValueError(
+                "Appliance hours_per_day must be between 0 and 24."
+            )
+
+        minimum_hours = _minimum_hours(usage)
+
+        if usage.hours_per_day < minimum_hours:
+            raise ValueError(
+                f"{_label_for(usage)} usage cannot be below "
+                f"{minimum_hours} hours per day."
+            )
+
+        if usage.category == "other":
+            if (
+                usage.custom_watts is None
+                or usage.custom_watts <= 0
+            ):
+                raise ValueError(
+                    f"Custom appliance '{_label_for(usage)}' "
+                    "must have a positive custom_watts value."
+                )
+
+        flexibility = _flexibility(usage)
+
+        if flexibility not in FLEXIBILITY_WEIGHT:
+            raise ValueError(
+                f"Unknown flexibility policy: {flexibility}"
+            )
+
+
+def _configuration_daily_kwh(
+    usage: ApplianceUsage,
+    hours: float,
+    day_of_week: int,
+    appliance_model: ApplianceModel,
+) -> float:
+    """Calculate total daily kWh for one configuration, including quantity."""
+
+    if usage.category == "other":
+        if usage.custom_watts is None or usage.custom_watts <= 0:
+            raise ValueError(
+                f"Custom appliance '{_label_for(usage)}' "
+                "must have a positive custom_watts value."
+            )
+
+        per_unit_kwh = (
+            usage.custom_watts * hours / 1000
+        )
+
+    else:
+        if usage.category not in APPLIANCE_CATALOG:
+            raise ValueError(
+                f"Unknown appliance category: {usage.category}"
+            )
+
+        per_unit_kwh = appliance_model.estimate_kwh(
+            usage.category,
+            hours,
+            day_of_week,
+            usage.specs,
+        )
+
+    return per_unit_kwh * usage.quantity
+
+
+def _appliance_score(
+    usage: ApplianceUsage,
+    daily_kwh: float,
+) -> float:
+    """Prioritize flexible configurations with higher energy consumption."""
+
+    weight = FLEXIBILITY_WEIGHT[_flexibility(usage)]
+
     return weight * daily_kwh
+
+
+def _estimate_tod_shift_savings(
+    usages: list[ApplianceUsage],
+    current_kwh_map: dict[str, float],
+    total_period_cost: float,
+    total_period_kwh: float,
+) -> tuple[list[TodShiftOpportunity], float]:
+    """Estimate illustrative ToD savings independently per configuration."""
+
+    if total_period_kwh <= 0:
+        return [], 0.0
+
+    average_rate = total_period_cost / total_period_kwh
+
+    peak_rate = average_rate * settings.tod_peak_multiplier
+    offpeak_rate = average_rate * settings.tod_offpeak_multiplier
+
+    opportunities = []
+    total_saving = 0.0
+
+    for usage in usages:
+        if not _is_shiftable(usage):
+            continue
+
+        daily_kwh = current_kwh_map[usage.configuration_id]
+
+        if daily_kwh <= 0:
+            continue
+
+        saving = daily_kwh * (peak_rate - offpeak_rate)
+
+        if saving <= 0:
+            continue
+
+        opportunities.append(
+            TodShiftOpportunity(
+                configuration_id=usage.configuration_id,
+                category=usage.category,
+                label=_label_for(usage),
+                quantity=usage.quantity,
+                daily_kwh=round(daily_kwh, 3),
+                estimated_saving=round(saving, 2),
+            )
+        )
+
+        total_saving += saving
+
+    return opportunities, total_saving
 
 
 def optimize(
@@ -84,69 +278,164 @@ def optimize(
     appliance_model: ApplianceModel,
     day_of_week: int = 0,
 ) -> OptimizationResult:
-    hours = {u.category: u.hours_per_day for u in usages}
-    specs_by_category = {u.category: u.specs for u in usages}
-    min_hours = {c: APPLIANCE_CATALOG[c]["min_hours"] for c in hours}
+    """Optimize appliance usage to fit within the supplied budget."""
 
-    def daily_kwh_for(hours_map: dict[str, float]) -> dict[str, float]:
+    _validate_usages(usages)
+
+    if duration_days < 1:
+        raise ValueError(
+            "Duration must be at least one day."
+        )
+
+    if budget < 0:
+        raise ValueError(
+            "Budget cannot be negative."
+        )
+
+    if not 0 <= day_of_week <= 6:
+        raise ValueError(
+            "day_of_week must be between 0 and 6."
+        )
+
+    usage_by_id = {
+        usage.configuration_id: usage
+        for usage in usages
+    }
+
+    original_hours = {
+        usage.configuration_id: usage.hours_per_day
+        for usage in usages
+    }
+
+    minimum_hours = {
+        usage.configuration_id: _minimum_hours(usage)
+        for usage in usages
+    }
+
+    def daily_kwh_for(
+        hours_map: dict[str, float],
+    ) -> dict[str, float]:
         return {
-            c: appliance_model.estimate_kwh(c, h, day_of_week, specs_by_category.get(c))
-            for c, h in hours_map.items()
+            configuration_id: _configuration_daily_kwh(
+                usage_by_id[configuration_id],
+                hours,
+                day_of_week,
+                appliance_model,
+            )
+            for configuration_id, hours in hours_map.items()
         }
 
-    original_kwh_map = daily_kwh_for(hours)
-    original_daily_kwh = sum(original_kwh_map.values())
-    original_cost = estimate_cost(original_daily_kwh * duration_days, duration_days)
+    def total_cost(
+        kwh_map: dict[str, float],
+    ) -> float:
+        total_daily_kwh = sum(kwh_map.values())
 
-    current_hours = dict(hours)
+        return estimate_cost(
+            total_daily_kwh * duration_days,
+            duration_days,
+        )
+
+    # Calculate original consumption and cost.
+    original_kwh_map = daily_kwh_for(original_hours)
+
+    original_daily_kwh = sum(original_kwh_map.values())
+
+    original_cost = total_cost(original_kwh_map)
+
+    # Start optimization from the original usage.
+    current_hours = dict(original_hours)
     current_kwh_map = dict(original_kwh_map)
 
-    def total_cost(kwh_map: dict[str, float]) -> float:
-        return estimate_cost(sum(kwh_map.values()) * duration_days, duration_days)
+    optimization_steps = 0
 
-    guard = 0
-    while total_cost(current_kwh_map) > budget and guard < 2000:
-        guard += 1
-        # pick the flexible appliance with the highest cut-priority score
-        # among those still above their minimum hours
+    # Reduce flexible configurations until the budget is met
+    # or no more reductions are possible.
+    while (
+        total_cost(current_kwh_map) > budget
+        and optimization_steps < MAX_OPTIMIZATION_STEPS
+    ):
+        optimization_steps += 1
+
         candidates = [
-            c for c in current_hours if current_hours[c] > min_hours[c]
+            configuration_id
+            for configuration_id, hours in current_hours.items()
+            if (
+                hours > minimum_hours[configuration_id]
+                and _flexibility(
+                    usage_by_id[configuration_id]
+                ) != "none"
+            )
         ]
+
         if not candidates:
-            break  # can't reduce further; budget may remain unmet
+            break
 
         candidates.sort(
-            key=lambda c: _appliance_score(c, current_kwh_map[c]), reverse=True
+            key=lambda configuration_id: _appliance_score(
+                usage_by_id[configuration_id],
+                current_kwh_map[configuration_id],
+            ),
+            reverse=True,
         )
-        target = candidates[0]
-        current_hours[target] = max(
-            min_hours[target], current_hours[target] - STEP_HOURS
+
+        target_id = candidates[0]
+
+        current_hours[target_id] = max(
+            minimum_hours[target_id],
+            current_hours[target_id] - STEP_HOURS,
         )
+
+        # Recalculate all configurations after each adjustment.
         current_kwh_map = daily_kwh_for(current_hours)
 
+    # Calculate final optimized results.
     final_cost = total_cost(current_kwh_map)
+
     projected_daily_kwh = sum(current_kwh_map.values())
 
     results = [
         ApplianceResult(
-            category=c,
-            label=APPLIANCE_CATALOG[c]["label"],
-            original_hours=hours[c],
-            recommended_hours=round(current_hours[c], 2),
-            daily_kwh=round(current_kwh_map[c], 3),
-            reduced=current_hours[c] < hours[c],
+            configuration_id=usage.configuration_id,
+            category=usage.category,
+            label=_label_for(usage),
+            quantity=usage.quantity,
+            original_hours=original_hours[
+                usage.configuration_id
+            ],
+            recommended_hours=round(
+                current_hours[usage.configuration_id],
+                2,
+            ),
+            daily_kwh=round(
+                current_kwh_map[usage.configuration_id],
+                3,
+            ),
+            reduced=(
+                current_hours[usage.configuration_id]
+                < original_hours[usage.configuration_id]
+            ),
         )
-        for c in hours
+        for usage in usages
     ]
 
+    # Estimate ToD opportunities using optimized consumption.
     tod_opportunities, tod_total = _estimate_tod_shift_savings(
-        current_hours, current_kwh_map, final_cost, projected_daily_kwh * duration_days
+        usages=usages,
+        current_kwh_map=current_kwh_map,
+        total_period_cost=final_cost,
+        total_period_kwh=projected_daily_kwh * duration_days,
     )
 
     return OptimizationResult(
         appliances=results,
-        projected_daily_kwh=round(projected_daily_kwh, 3),
-        projected_total_kwh=round(projected_daily_kwh * duration_days, 3),
+        projected_daily_kwh=round(
+            projected_daily_kwh,
+            3,
+        ),
+        projected_total_kwh=round(
+            projected_daily_kwh * duration_days,
+            3,
+        ),
         projected_cost=final_cost,
         original_cost=original_cost,
         budget=budget,
@@ -155,52 +444,3 @@ def optimize(
         tod_shift_opportunities=tod_opportunities,
         tod_total_saving=round(tod_total, 2),
     )
-
-
-def _estimate_tod_shift_savings(
-    current_hours: dict[str, float],
-    current_kwh_map: dict[str, float],
-    total_period_cost: float,
-    total_period_kwh: float,
-) -> tuple[list[TodShiftOpportunity], float]:
-    """
-    Illustrative savings if TNEB offered time-of-day pricing (it doesn't
-    today — see Settings.tod_peak_multiplier's docstring) and shiftable
-    appliances (washing machine, water heater, motor pump) currently
-    assumed to run during the evening peak window were moved to off-peak
-    hours instead. Uses the average per-kWh rate implied by the slab tariff
-    over the full period (total_period_cost / total_period_kwh) as the
-    reference rate for both windows — NOT total cost divided by a single
-    day's kWh, which would inflate the rate by ~duration_days times.
-
-    `current_kwh_map` holds each appliance's DAILY kwh, so the returned
-    per-appliance savings (and `total_saving`) are also daily figures —
-    callers multiply by duration_days for a period total.
-    """
-    if total_period_kwh <= 0:
-        return [], 0.0
-
-    avg_rate = total_period_cost / total_period_kwh
-    peak_cost_per_kwh = avg_rate * settings.tod_peak_multiplier
-    offpeak_cost_per_kwh = avg_rate * settings.tod_offpeak_multiplier
-
-    opportunities = []
-    total_saving = 0.0
-    for category, hrs in current_hours.items():
-        if hrs <= 0 or not APPLIANCE_CATALOG[category].get("shiftable"):
-            continue
-        daily_kwh = current_kwh_map[category]
-        saving = daily_kwh * (peak_cost_per_kwh - offpeak_cost_per_kwh)
-        if saving <= 0:
-            continue
-        opportunities.append(
-            TodShiftOpportunity(
-                category=category,
-                label=APPLIANCE_CATALOG[category]["label"],
-                daily_kwh=round(daily_kwh, 3),
-                estimated_saving=round(saving, 2),
-            )
-        )
-        total_saving += saving
-
-    return opportunities, total_saving

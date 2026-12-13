@@ -1,13 +1,17 @@
+
 import axios from "axios";
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "http://localhost:8000/api";
 
 export const api = axios.create({ baseURL: API_BASE_URL });
 
+// ------------------------------------------------------------------
+// Appliance catalog and specifications
+
 export interface SpecFieldSchema {
   key: string;
   label: string;
-  type: "select" | "boolean";
+  type: "select" | "boolean" | "number";
   options: (string | number)[];
   default: string | number | boolean;
   unit: string;
@@ -26,10 +30,19 @@ export interface ApplianceCatalogEntry {
 
 export type ApplianceSpecs = Record<string, string | number | boolean>;
 
+// ------------------------------------------------------------------
+// Planner API
+
 export interface ApplianceInput {
+  configuration_id: string;
   category: string;
+  quantity: number;
   hours_per_day: number;
   specs: ApplianceSpecs;
+
+  // Used only for custom appliances
+  custom_name?: string;
+  custom_watts?: number;
 }
 
 export interface PlanRequest {
@@ -39,8 +52,10 @@ export interface PlanRequest {
 }
 
 export interface ApplianceResult {
+  configuration_id: string;
   category: string;
   label: string;
+  quantity: number;
   original_hours: number;
   recommended_hours: number;
   daily_kwh: number;
@@ -48,8 +63,10 @@ export interface ApplianceResult {
 }
 
 export interface TodShiftOpportunity {
+  configuration_id: string;
   category: string;
   label: string;
+  quantity: number;
   daily_kwh: number;
   estimated_saving_per_day: number;
 }
@@ -84,7 +101,8 @@ export async function whatIf(payload: PlanRequest): Promise<PlanResponse> {
   return res.data;
 }
 
-// ---------------------------------------------------------------- bills / OCR
+// ------------------------------------------------------------------
+// Bills / OCR
 
 export interface ParsedReading {
   period_end: string | null;
@@ -176,16 +194,25 @@ export interface BillAnalysis {
 export async function uploadBills(files: File[]): Promise<BillUploadResponse> {
   const form = new FormData();
   files.forEach((f) => form.append("files", f));
-  const res = await api.post<BillUploadResponse>("/bills/upload", form, { timeout: 120_000 });
+  const res = await api.post<BillUploadResponse>("/bills/upload", form, {
+    timeout: 120_000,
+  });
   return res.data;
 }
 
-export async function analyzeBills(readings: BillReadingInput[], horizonMonths = 3): Promise<BillAnalysis> {
-  const res = await api.post<BillAnalysis>("/bills/analyze", { readings, horizon_months: horizonMonths });
+export async function analyzeBills(
+  readings: BillReadingInput[],
+  horizonMonths = 3
+): Promise<BillAnalysis> {
+  const res = await api.post<BillAnalysis>("/bills/analyze", {
+    readings,
+    horizon_months: horizonMonths,
+  });
   return res.data;
 }
 
-// ------------------------------------------------------------------ scenario
+// ------------------------------------------------------------------
+// Scenario
 
 export interface ApplianceChangeInput {
   action: "add" | "remove";
@@ -218,17 +245,26 @@ export interface ScenarioResponse {
     daily_kwh: number;
     monthly_kwh: number;
   }[];
-  months: { label: string; baseline_kwh: number; new_kwh: number; baseline_cost: number; new_cost: number }[];
+  months: {
+    label: string;
+    baseline_kwh: number;
+    new_kwh: number;
+    baseline_cost: number;
+    new_cost: number;
+  }[];
   verdict: string;
   tips: string[];
 }
 
-export async function runScenario(payload: ScenarioRequest): Promise<ScenarioResponse> {
+export async function runScenario(
+  payload: ScenarioRequest
+): Promise<ScenarioResponse> {
   const res = await api.post<ScenarioResponse>("/scenario", payload);
   return res.data;
 }
 
-// ----------------------------------------------------------------- assistant
+// ------------------------------------------------------------------
+// Assistant
 
 export interface ChatMessage {
   role: "user" | "assistant";
@@ -241,8 +277,15 @@ export interface ChatResponse {
   tools_used: string[];
 }
 
-export async function sendChat(messages: ChatMessage[], context: Record<string, unknown>): Promise<ChatResponse> {
-  const res = await api.post<ChatResponse>("/chat", { messages, context }, { timeout: 120_000 });
+export async function sendChat(
+  messages: ChatMessage[],
+  context: Record<string, unknown>
+): Promise<ChatResponse> {
+  const res = await api.post<ChatResponse>(
+    "/chat",
+    { messages, context },
+    { timeout: 120_000 }
+  );
   return res.data;
 }
 

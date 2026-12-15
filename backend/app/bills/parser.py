@@ -1,59 +1,61 @@
-"""Turns raw OCR / PDF text from an electricity bill into structured readings.
 
-Two input shapes are handled:
+"""Electricity bill text parsing for WattWise.
 
-* **A single bill** (TNEB/TANGEDCO e-bill, printed card, photo of a bill):
-  looks for labelled fields — units consumed, previous/present meter
-  reading, bill amount, bill/reading date — using tolerant regexes, because
-  OCR output mangles spacing, punctuation and casing.
-* **A handwritten or typed log** of several months ("Jan 2025 - 245 units -
-  Rs 980"): every line that carries a month name + a number becomes its own
-  reading.
+Supports:
+- Basic bill readings used by the existing forecasting pipeline.
+- Detailed TNPDCL/TANGEDCO invoice extraction.
+- Typed or handwritten multi-period reading logs.
 
-Every value comes back with a confidence score and the UI shows them in an
-editable table, so a misread digit is corrected by the user rather than
-silently corrupting the trend analysis.
+Unknown invoice values remain None. A blank charge is not assumed to be zero.
 """
 from __future__ import annotations
 
 import re
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
+from typing import Any
+
 
 MONTHS = {
     "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
-    "jul": 7, "aug": 8, "sep": 9, "sept": 9, "oct": 10, "nov": 11, "dec": 12,
+    "jul": 7, "aug": 8, "sep": 9, "sept": 9, "oct": 10, "nov": 11,
+    "dec": 12,
 }
-MONTH_RE = r"(jan|feb|mar|apr|may|jun|jul|aug|sept?|oct|nov|dec)[a-z]*\.?"
 
+MONTH_RE = r"(jan|feb|mar|apr|may|jun|jul|aug|sept?|oct|nov|dec)[a-z]*\.?"
 NUM = r"(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?"
+DATE_NUMERIC = r"\b(\d{1,2})[\-/.](\d{1,2})[\-/.](\d{2,4})\b"
+DATE_TEXT = rf"\b(\d{{1,2}})?\s*{MONTH_RE}[\s,\-/']*(\d{{2,4}})\b"
 
 UNITS_PATTERNS = [
     rf"(?:units?\s*consumed|consumption|consumed\s*units?|total\s*units?|net\s*units?|units?\s*used|energy\s*consumed)\s*(?:\(?\s*kwh\s*\)?)?\s*[:\-=]?\s*{NUM}",
     rf"{NUM}\s*(?:kwh|units?)\b",
 ]
+
 AMOUNT_PATTERNS = [
-    rf"(?:net\s*amount|bill\s*amount|amount\s*payable|total\s*amount|amount\s*due|cc\s*charges|current\s*charges|amount)\s*(?:\(?\s*(?:rs|inr|₹)\.?\s*\)?)?\s*[:\-=]?\s*(?:rs\.?|inr|₹)?\s*{NUM}",
+    rf"(?:net\s*payable\s*amount|net\s*amount|bill\s*amount|amount\s*payable|total\s*amount|amount\s*due|cc\s*charges|current\s*charges|amount)\s*(?:\(?\s*(?:rs|inr|₹)\.?\s*\)?)?\s*[:\-=]?\s*(?:rs\.?|inr|₹)?\s*{NUM}",
     rf"(?:rs\.?|inr|₹)\s*{NUM}",
 ]
-PREV_READING = rf"(?:previous|prev\.?|old|last)\s*(?:meter\s*)?reading\s*[:\-=]?\s*{NUM}"
-CURR_READING = rf"(?:present|current|curr\.?|new|final)\s*(?:meter\s*)?reading\s*[:\-=]?\s*{NUM}"
-DATE_NUMERIC = r"\b(\d{1,2})[\-/.](\d{1,2})[\-/.](\d{2,4})\b"
-DATE_TEXT = rf"\b(\d{{1,2}})?\s*{MONTH_RE}[\s,\-/']*(\d{{2,4}})\b"
 
-TNEB_MARKERS = ("tneb", "tangedco", "tnpdcl", "tamil nadu", "tamilnadu", "bi-monthly", "bimonthly")
+PREV_READING = rf"(?:previous|prev\.?|old|last|initial)\s*(?:meter\s*)?reading\s*[:\-=]?\s*{NUM}"
+CURR_READING = rf"(?:present|current|curr\.?|new|final)\s*(?:meter\s*)?reading\s*[:\-=]?\s*{NUM}"
+
+TNEB_MARKERS = (
+    "tneb", "tangedco", "tnpdcl", "tamil nadu", "tamilnadu",
+    "bi-monthly", "bimonthly",
+)
 
 
 @dataclass
 class ParsedReading:
-    period_end: str | None          # ISO date — end of the billing period
-    period_days: int                # length of the billing period
+    period_end: str | None
+    period_days: int
     units_kwh: float | None
     amount_inr: float | None = None
     previous_reading: float | None = None
     current_reading: float | None = None
-    confidence: float = 0.0         # 0-1, how sure the parser is about units_kwh
-    source: str = "ocr"             # "ocr" | "pdf_text_layer" | "ai_vision" | "manual"
+    confidence: float = 0.0
+    source: str = "ocr"
     notes: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
@@ -68,79 +70,192 @@ def _to_float(whole: str, frac: str | None) -> float:
 
 
 def _normalise(text: str) -> str:
-    text = text.replace("₹", "₹").replace("|", " ")
-    # Common OCR digit confusions inside numbers: O->0, l/I->1 when flanked by digits.
+    text = text.replace("|", " ")
     text = re.sub(r"(?<=\d)[Oo](?=\d)", "0", text)
     text = re.sub(r"(?<=\d)[lI](?=\d)", "1", text)
     return text
 
 
-def _year(y: str) -> int:
-    n = int(y)
-    return n + 2000 if n < 100 else n
+def _year(value: str) -> int:
+    number = int(value)
+    return number + 2000 if number < 100 else number
+
+
+def _parse_date(value: str | None) -> str | None:
+    if not value:
+        return None
+
+    value = value.strip()
+    for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y",
+                "%d/%m/%y", "%d-%m-%y", "%d.%m.%y"):
+        try:
+            return datetime.strptime(value, fmt).date().isoformat()
+        except ValueError:
+            pass
+
+    return None
 
 
 def _parse_dates(text: str) -> list[date]:
     found: list[date] = []
-    for d, m, y in re.findall(DATE_NUMERIC, text):
+
+    for day, month, year in re.findall(DATE_NUMERIC, text):
         try:
-            found.append(date(_year(y), int(m), int(d)))
+            found.append(date(_year(year), int(month), int(day)))
         except ValueError:
             continue
-    for d, mon, y in re.findall(DATE_TEXT, text, flags=re.IGNORECASE):
-        month = MONTHS.get(mon.lower()[:4] if mon.lower().startswith("sept") else mon.lower()[:3])
+
+    for day, month_text, year in re.findall(
+        DATE_TEXT, text, flags=re.IGNORECASE
+    ):
+        month = MONTHS.get(
+            month_text.lower()[:4]
+            if month_text.lower().startswith("sept")
+            else month_text.lower()[:3]
+        )
         if not month:
             continue
         try:
-            found.append(date(_year(y), month, int(d) if d else 28))
+            found.append(
+                date(_year(year), month, int(day) if day else 28)
+            )
         except ValueError:
             continue
+
     today = date.today()
-    return [d for d in found if date(2000, 1, 1) <= d <= today + timedelta(days=60)]
+    return [
+        value for value in found
+        if date(2000, 1, 1) <= value <= today + timedelta(days=60)
+    ]
 
 
-def _first_number(patterns: list[str], text: str, lo: float, hi: float) -> tuple[float | None, int]:
-    """Returns (value, index_of_pattern_that_matched) — earlier patterns are
-    the labelled ones and earn higher confidence."""
-    for idx, pattern in enumerate(patterns):
+def _first_number(
+    patterns: list[str],
+    text: str,
+    lower: float,
+    upper: float,
+) -> tuple[float | None, int]:
+    for index, pattern in enumerate(patterns):
         for match in re.finditer(pattern, text, flags=re.IGNORECASE):
-            groups = [g for g in match.groups()]
+            groups = list(match.groups())
             value = _to_float(groups[-2], groups[-1])
-            if lo <= value <= hi:
-                return value, idx
+            if lower <= value <= upper:
+                return value, index
     return None, -1
 
 
 def _default_period_days(text_lower: str) -> int:
-    return 60 if any(m in text_lower for m in TNEB_MARKERS) else 30
+    return 60 if any(marker in text_lower for marker in TNEB_MARKERS) else 30
+
+
+def _find_value(
+    text: str,
+    patterns: list[str],
+    flags: int = re.IGNORECASE | re.MULTILINE,
+) -> str | None:
+    for pattern in patterns:
+        match = re.search(pattern, text, flags)
+        if match:
+            value = match.group(1).strip(" \t:;-")
+            return value or None
+    return None
+
+
+def _find_number(text: str, patterns: list[str]) -> float | None:
+    for pattern in patterns:
+        match = re.search(pattern, text, re.IGNORECASE | re.MULTILINE)
+        if match:
+            try:
+                return _to_float(match.group(1), match.group(2))
+            except (ValueError, IndexError):
+                continue
+    return None
+
+
+def _labelled_amount(text: str, labels: list[str]) -> float | None:
+    """Read an amount occurring after a named invoice charge label."""
+    for label in labels:
+        pattern = (
+            rf"{label}\s*[:\-]?\s*"
+            rf"(?:Rs\.?|INR|₹)?\s*"
+            rf"(-?\s*{NUM})"
+        )
+        match = re.search(pattern, text, re.IGNORECASE)
+        if match:
+            number_text = match.group(1).replace(" ", "")
+            number_match = re.search(NUM, number_text)
+            if number_match:
+                value = _to_float(
+                    number_match.group(1), number_match.group(2)
+                )
+                return -value if number_text.startswith("-") else value
+    return None
+
+
+def _period_from_text(text: str) -> tuple[str | None, str | None]:
+    patterns = [
+        r"Bill\s*Period\s*[:\-]?\s*(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})\s*[-–to]+\s*(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})",
+        r"Billing\s*Period\s*[:\-]?\s*(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})\s*[-–to]+\s*(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, text, re.IGNORECASE)
+        if match:
+            return _parse_date(match.group(1)), _parse_date(match.group(2))
+    return None, None
+
+
+def _charge_value(text: str, label: str) -> float | None:
+    escaped = re.escape(label).replace(r"\ ", r"\s*")
+    pattern = (
+        rf"{escaped}\s*[:\-]?\s*"
+        rf"(?:Rs\.?|INR|₹)?\s*"
+        rf"(-?\s*{NUM})"
+    )
+    match = re.search(pattern, text, re.IGNORECASE)
+    if not match:
+        return None
+
+    raw = match.group(1).replace(" ", "")
+    number = re.search(NUM, raw)
+    if not number:
+        return None
+
+    value = _to_float(number.group(1), number.group(2))
+    return -value if raw.startswith("-") else value
 
 
 def parse_multi_month_log(text: str) -> list[ParsedReading]:
-    """Handwritten/typed logs: one reading per line that has month + number."""
+    """Parse typed logs containing one month and unit value per line."""
     readings: list[ParsedReading] = []
-    line_re = re.compile(rf"{MONTH_RE}[\s,\-/']*(\d{{2,4}})?", re.IGNORECASE)
+    line_re = re.compile(
+        rf"{MONTH_RE}[\s,\-/']*(\d{{2,4}})?", re.IGNORECASE
+    )
+
     for raw in text.splitlines():
         line = raw.strip()
-        m = line_re.search(line)
-        if not m:
+        match = line_re.search(line)
+        if not match:
             continue
-        rest = line[m.end():]
+
+        rest = line[match.end():]
         units, _ = _first_number(UNITS_PATTERNS, rest, 1, 20000)
+
         if units is None:
-            # bare "Jan 2025 245" — first standalone number after the month
             bare = re.search(r"\b(\d{2,5})(?:\.\d+)?\b", rest)
             units = float(bare.group(1)) if bare else None
+
         if units is None:
             continue
+
         amount, _ = _first_number(AMOUNT_PATTERNS, rest, 1, 500000)
-        mon = m.group(1).lower()
-        month = MONTHS.get(mon[:3]) or 1
-        year = _year(m.group(2)) if m.group(2) else date.today().year
-        # A log line names a month; treat its end as the reading date.
-        nxt = date(year + (month == 12), month % 12 + 1, 1)
+        month_text = match.group(1).lower()
+        month = MONTHS.get(month_text[:3]) or 1
+        year = _year(match.group(2)) if match.group(2) else date.today().year
+
+        next_month = date(year + (month == 12), month % 12 + 1, 1)
         readings.append(
             ParsedReading(
-                period_end=(nxt - timedelta(days=1)).isoformat(),
+                period_end=(next_month - timedelta(days=1)).isoformat(),
                 period_days=30,
                 units_kwh=units,
                 amount_inr=amount if amount != units else None,
@@ -148,24 +263,29 @@ def parse_multi_month_log(text: str) -> list[ParsedReading]:
                 notes=[f"Parsed from line: '{line[:60]}'"],
             )
         )
+
     return readings
 
 
 def parse_single_bill(text: str, source: str = "ocr") -> ParsedReading:
+    """Extract the core fields required by the existing trend model."""
     text_lower = text.lower()
     notes: list[str] = []
 
-    prev_r, _ = _first_number([PREV_READING], text, 0, 10_000_000)
-    curr_r, _ = _first_number([CURR_READING], text, 0, 10_000_000)
-    units, units_idx = _first_number(UNITS_PATTERNS, text, 1, 20000)
-    confidence = {0: 0.9, 1: 0.55}.get(units_idx, 0.0)
+    previous, _ = _first_number([PREV_READING], text, 0, 10_000_000)
+    current, _ = _first_number([CURR_READING], text, 0, 10_000_000)
+    units, units_index = _first_number(UNITS_PATTERNS, text, 1, 20000)
+    confidence = {0: 0.9, 1: 0.55}.get(units_index, 0.0)
 
-    if prev_r is not None and curr_r is not None and curr_r > prev_r:
-        diff = curr_r - prev_r
-        if units is None or abs(diff - units) / max(units, 1) > 0.05:
+    if previous is not None and current is not None and current >= previous:
+        difference = current - previous
+        if units is None or abs(difference - units) / max(units, 1) > 0.05:
             if units is not None:
-                notes.append(f"Units field ({units:g}) differs from meter difference ({diff:g}); using meter difference.")
-            units = diff
+                notes.append(
+                    f"Units field ({units:g}) differs from meter difference "
+                    f"({difference:g}); using meter difference."
+                )
+            units = difference
         confidence = 0.95
 
     amount, _ = _first_number(AMOUNT_PATTERNS, text, 1, 500000)
@@ -173,45 +293,307 @@ def parse_single_bill(text: str, source: str = "ocr") -> ParsedReading:
         amount = None
 
     period_days = _default_period_days(text_lower)
+    period_start, period_end = _period_from_text(text)
     dates = sorted(set(_parse_dates(text)))
-    period_end = None
-    if dates:
+
+    if period_end:
+        end_date = date.fromisoformat(period_end)
+        if period_start:
+            start_date = date.fromisoformat(period_start)
+            period_days = (end_date - start_date).days
+    elif dates:
         period_end = dates[-1].isoformat()
         if len(dates) >= 2:
             span = (dates[-1] - dates[-2]).days
-            if 20 <= span <= 70:
+            if 20 <= span <= 92:
                 period_days = span
     else:
-        notes.append("No bill date found — please set the billing month.")
+        notes.append("No bill date found — please set the billing date.")
 
     if units is None:
         notes.append("Couldn't find units consumed — please type it in.")
 
     return ParsedReading(
         period_end=period_end,
-        period_days=period_days,
+        period_days=max(period_days, 1),
         units_kwh=units,
         amount_inr=amount,
-        previous_reading=prev_r,
-        current_reading=curr_r,
+        previous_reading=previous,
+        current_reading=current,
         confidence=round(confidence, 2),
         source=source,
         notes=notes,
     )
 
 
-def parse_bill_text(text: str, source: str = "ocr") -> list[ParsedReading]:
+def parse_bill_text(
+    text: str,
+    source: str = "ocr",
+) -> list[ParsedReading]:
+    """Backward-compatible parser used by the existing upload endpoint."""
     text = _normalise(text)
     multi = parse_multi_month_log(text)
-    # A log with 2+ month lines and no "units consumed" label is treated as a
-    # history table; otherwise it's one bill (whose dates also contain months).
-    has_bill_labels = re.search(r"units?\s*consumed|meter\s*reading|amount\s*payable|net\s*amount", text, re.IGNORECASE)
+
+    has_bill_labels = re.search(
+        r"units?\s*consumed|meter\s*reading|amount\s*payable|net\s*amount",
+        text,
+        re.IGNORECASE,
+    )
+
     if len(multi) >= 2 and not has_bill_labels:
-        for r in multi:
-            r.source = source
+        for reading in multi:
+            reading.source = source
         return multi
+
     return [parse_single_bill(text, source)]
 
 
-def parse_iso(d: str) -> date:
-    return datetime.fromisoformat(d).date()
+def parse_invoice_text(text: str) -> dict[str, Any]:
+    """Extract a detailed TNPDCL-style invoice into a structured dictionary.
+
+    This function deliberately keeps absent values as None. It does not
+    calculate tariff, subsidy eligibility, or a forecast.
+    """
+    text = _normalise(text)
+    period_start, period_end = _period_from_text(text)
+
+    invoice_date = _find_value(
+        text,
+        [
+            r"Invoice\s*Date\s*[:\-]?\s*(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})",
+            r"Date\s*of\s*Invoice\s*[:\-]?\s*(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})",
+        ],
+    )
+    due_date = _find_value(
+        text,
+        [
+            r"Due\s*Date\s*[:\-]?\s*(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})",
+            r"Pay\s*Before\s*[:\-]?\s*(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})",
+        ],
+    )
+
+    previous = _find_number(
+        text,
+        [
+            rf"(?:Initial|Previous)\s*(?:Meter\s*)?Reading\s*[:\-]?\s*{NUM}",
+        ],
+    )
+    current = _find_number(
+        text,
+        [
+            rf"(?:Final|Present|Current)\s*(?:Meter\s*)?Reading\s*[:\-]?\s*{NUM}",
+        ],
+    )
+    multiplier = _find_number(
+        text,
+        [
+            rf"(?:MF|Multiplying\s*Factor)\s*[:\-]?\s*{NUM}",
+        ],
+    )
+    units = _find_number(
+        text,
+        [
+            rf"Consumption\s*(?:after\s*MF(?:\s*&\s*DT\s*Loss)?)?\s*[:\-]?\s*{NUM}",
+            rf"Units?\s*Consumed\s*[:\-]?\s*{NUM}",
+        ],
+    )
+
+    meter_difference = None
+    if previous is not None and current is not None:
+        meter_difference = round(
+            (current - previous) * (multiplier if multiplier is not None else 1),
+            2,
+        )
+
+    validation_notes: list[str] = []
+    if units is not None and meter_difference is not None:
+        if abs(units - meter_difference) > max(2, units * 0.02):
+            validation_notes.append(
+                "Recorded consumption does not match the meter-reading "
+                "difference multiplied by MF. Please verify the invoice."
+            )
+
+    charges = {
+        "energy_charges": _charge_value(text, "Energy Charges"),
+        "fixed_charges": _charge_value(text, "Fixed Charges"),
+        "welding_surcharge": _charge_value(text, "Welding Surcharge"),
+        "excess_md_charges": _charge_value(text, "Excess MD Charges"),
+        "lpf_penalty": _charge_value(text, "Penalty for LPF"),
+        "network_charges": _charge_value(text, "Network Charges"),
+        "electricity_tax": _charge_value(text, "Electricity Tax"),
+        "tcs_tds": _charge_value(text, "TCS/TDS"),
+        "other_charges": _charge_value(text, "Other Charges"),
+        "asd_demand": _charge_value(text, "ASD Demand"),
+        "old_arrears": _charge_value(text, "Old Arrears"),
+        "advance_cc_adjustment": _charge_value(
+            text, "Advance CC adjustment"
+        ),
+        "refund_of_security_deposit": _charge_value(
+            text, "Refund of SD"
+        ),
+        "round_off": _charge_value(text, "Round off"),
+    }
+
+    subsidy = _charge_value(text, "Govt Subsidy")
+    if subsidy is None:
+        subsidy = _charge_value(text, "Government Subsidy")
+
+    net_payable = _charge_value(text, "Net Payable Amount")
+    if net_payable is None:
+        net_payable = _charge_value(text, "Net Amount Payable")
+
+    security_deposit = {
+        "opening_balance": _charge_value(
+            text, "Balance as on 01-04-2025"
+        ),
+        "collected_during_year": _charge_value(
+            text, "Collected during year 2025-2026"
+        ),
+        "interest_credited": _charge_value(text, "Interest credited"),
+        "refund_made": _charge_value(text, "Refund made"),
+        "collected_after_year_end": _charge_value(
+            text, "Collected after 31-3-2026"
+        ),
+        "closing_balance": _charge_value(
+            text, "Total as on 14/12/2026"
+        ),
+        "minimum_consumer_deposit": _charge_value(
+            text, "MCD as of"
+        ),
+    }
+
+    advance_cc = {
+        "opening_balance": _charge_value(
+            text, "Balance as of 17/07/2026"
+        ),
+        "collection_during_period": _charge_value(
+            text, "Collection during period"
+        ),
+        "interest_allowed": _charge_value(text, "Interest allowed"),
+        "adjusted_including_this_bill": _charge_value(
+            text, "Adjusted including this bill"
+        ),
+        "closing_balance": _charge_value(
+            text, "Balance as of 18/09/2026"
+        ),
+    }
+
+    return {
+        "issuer": _find_value(
+            text,
+            [
+                r"(TAMIL\s*NADU\s*POWER\s*DISTRIBUTION\s*CORPORATION\s*LIMITED)",
+                r"(TANGEDCO)",
+                r"(TNPDCL)",
+            ],
+        ),
+        "consumer_name": _find_value(
+            text,
+            [
+                r"Consumer\s*Name\s*[:\-]?\s*(.+)",
+                r"Name\s*of\s*the\s*Consumer\s*[:\-]?\s*(.+)",
+            ],
+        ),
+        "service_connection_number": _find_value(
+            text,
+            [
+                r"Service\s*Connection\s*(?:Number|No\.?)?\s*[:\-]?\s*([A-Z0-9-]+)",
+                r"Service\s*No\.?\s*[:\-]?\s*([A-Z0-9-]+)",
+            ],
+        ),
+        "invoice_number": _find_value(
+            text,
+            [
+                r"Invoice\s*No\.?\s*[:\-]?\s*([A-Z0-9/-]+)",
+            ],
+        ),
+        "invoice_date": _parse_date(invoice_date),
+        "billing_month": _find_value(
+            text,
+            [r"for\s*month\s*([A-Za-z]+\s+\d{4})"],
+        ),
+        "tariff": _find_value(
+            text,
+            [r"Tariff\s*(?:Applied)?\s*[:\-]?\s*([A-Z0-9]+)"],
+        ),
+        "sanctioned_load_kw": _find_number(
+            text,
+            [rf"Sanctioned\s*Load\s*[:\-]?\s*{NUM}"],
+        ),
+        "distribution": _find_value(
+            text,
+            [r"Distribution\s*[:\-]?\s*(.+)"],
+        ),
+        "section": _find_value(
+            text,
+            [r"Section\s*[:\-]?\s*(.+)"],
+        ),
+        "circle": _find_value(
+            text,
+            [r"Circle\s*[:\-]?\s*(.+)"],
+        ),
+        "phase": _find_value(
+            text,
+            [r"Phase\s*[:\-]?\s*(\w+(?:\s*phase)?)"],
+        ),
+        "consumer_address": _find_value(
+            text,
+            [r"Consumer\s*Address\s*[:\-]?\s*(.+)"],
+        ),
+        "meter_number": _find_value(
+            text,
+            [r"Meter\s*(?:No\.?|Number)\s*[:\-]?\s*([A-Z0-9-]+)"],
+        ),
+        "supply_type": _find_value(
+            text,
+            [r"Supply\s*Type\s*[:\-]?\s*(\w+)"],
+        ),
+        "billing_cycle": _find_value(
+            text,
+            [r"Billing\s*Cycle\s*[:\-]?\s*([A-Za-z-]+)"],
+        ),
+        "bill_period_start": period_start,
+        "bill_period_end": period_end,
+        "due_date": _parse_date(due_date),
+        "solar_rts": _find_value(
+            text, [r"Solar\s*RTS\s*[:\-]?\s*(YES|NO)"]
+        ),
+        "reverse_charge": _find_value(
+            text, [r"Reverse\s*Charge\s*[:\-]?\s*(YES|NO)"]
+        ),
+        "welding": _find_value(
+            text, [r"Welding\s*[:\-]?\s*(YES|NO)"]
+        ),
+        "ct_type": _find_value(
+            text, [r"CT\s*/?\s*Non-CT\s*[:\-]?\s*(.+)"]
+        ),
+        "meter_readings": {
+            "initial": previous,
+            "final": current,
+            "multiplying_factor": multiplier,
+            "consumption_kwh": units,
+            "calculated_consumption_kwh": meter_difference,
+            "maximum_demand": _find_number(
+                text,
+                [rf"Max(?:imum)?\s*Demand\s*(?:Recorded)?\s*[:\-]?\s*{NUM}"],
+            ),
+            "power_factor": _find_number(
+                text,
+                [rf"Power\s*Factor\s*(?:Recorded)?\s*[:\-]?\s*{NUM}"],
+            ),
+        },
+        "charges": charges,
+        "government_subsidy": subsidy,
+        "net_payable_amount": net_payable,
+        "amount_in_words": _find_value(
+            text,
+            [r"Amount\s*in\s*words\s*[:\-]?\s*(.+)"],
+        ),
+        "security_deposit": security_deposit,
+        "advance_cc_account": advance_cc,
+        "validation_notes": validation_notes,
+    }
+
+
+def parse_iso(value: str) -> date:
+    return datetime.fromisoformat(value).date()

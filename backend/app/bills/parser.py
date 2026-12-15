@@ -2,11 +2,12 @@
 """Electricity bill text parsing for WattWise.
 
 Supports:
-- Basic bill readings used by the existing forecasting pipeline.
+- Basic electricity bill readings.
 - Detailed TNPDCL/TANGEDCO invoice extraction.
+- TNPDCL tabular meter-reading extraction.
 - Typed or handwritten multi-period reading logs.
 
-Unknown invoice values remain None. A blank charge is not assumed to be zero.
+Unknown invoice values remain None. Blank charges are never assumed to be zero.
 """
 from __future__ import annotations
 
@@ -86,8 +87,10 @@ def _parse_date(value: str | None) -> str | None:
         return None
 
     value = value.strip()
-    for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y",
-                "%d/%m/%y", "%d-%m-%y", "%d.%m.%y"):
+    for fmt in (
+        "%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y",
+        "%d/%m/%y", "%d-%m-%y", "%d.%m.%y",
+    ):
         try:
             return datetime.strptime(value, fmt).date().isoformat()
         except ValueError:
@@ -172,26 +175,6 @@ def _find_number(text: str, patterns: list[str]) -> float | None:
     return None
 
 
-def _labelled_amount(text: str, labels: list[str]) -> float | None:
-    """Read an amount occurring after a named invoice charge label."""
-    for label in labels:
-        pattern = (
-            rf"{label}\s*[:\-]?\s*"
-            rf"(?:Rs\.?|INR|₹)?\s*"
-            rf"(-?\s*{NUM})"
-        )
-        match = re.search(pattern, text, re.IGNORECASE)
-        if match:
-            number_text = match.group(1).replace(" ", "")
-            number_match = re.search(NUM, number_text)
-            if number_match:
-                value = _to_float(
-                    number_match.group(1), number_match.group(2)
-                )
-                return -value if number_text.startswith("-") else value
-    return None
-
-
 def _period_from_text(text: str) -> tuple[str | None, str | None]:
     patterns = [
         r"Bill\s*Period\s*[:\-]?\s*(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})\s*[-–to]+\s*(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})",
@@ -216,19 +199,118 @@ def _charge_value(text: str, label: str) -> float | None:
         return None
 
     raw = match.group(1).replace(" ", "")
-    number = re.search(NUM, raw)
-    if not number:
+    number_match = re.search(NUM, raw)
+    if not number_match:
         return None
 
-    value = _to_float(number.group(1), number.group(2))
+    value = _to_float(number_match.group(1), number_match.group(2))
     return -value if raw.startswith("-") else value
+
+
+def _parse_tnpdcl_meter_table(text: str) -> dict[str, Any] | None:
+    """Extract the TNPDCL READING and DATE table rows."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+
+    reading_index = next(
+        (
+            i for i, line in enumerate(lines)
+            if re.match(r"^READING\b", line, re.IGNORECASE)
+        ),
+        None,
+    )
+
+    if reading_index is None:
+        return None
+
+    def numeric_values(value: str) -> list[float]:
+        matches = re.findall(
+            r"(?<![A-Za-z])\d[\d,]*(?:\.\d+)?",
+            value,
+        )
+        return [float(item.replace(",", "")) for item in matches]
+
+    reading_values = numeric_values(
+        re.sub(
+            r"^READING\b",
+            "",
+            lines[reading_index],
+            flags=re.IGNORECASE,
+        )
+    )
+
+    cursor = reading_index + 1
+
+    while len(reading_values) < 4 and cursor < len(lines):
+        if re.match(r"^DATE\b", lines[cursor], re.IGNORECASE):
+            break
+        reading_values.extend(numeric_values(lines[cursor]))
+        cursor += 1
+
+    if len(reading_values) < 4:
+        return None
+
+    # TNPDCL column order:
+    # Final, Initial, MF, Consumption, Max Demand,
+    # Max Demand with MF, Power Factor.
+    final_reading = reading_values[0]
+    initial_reading = reading_values[1]
+    multiplier = reading_values[2]
+    consumption = reading_values[3]
+
+    maximum_demand = (
+        reading_values[4] if len(reading_values) > 4 else None
+    )
+    power_factor = (
+        reading_values[6] if len(reading_values) > 6 else None
+    )
+
+    date_line = next(
+        (
+            line for line in lines[reading_index + 1:]
+            if re.match(r"^DATE\b", line, re.IGNORECASE)
+        ),
+        "",
+    )
+
+    dates = re.findall(DATE_NUMERIC, date_line)
+    period_end = None
+    period_start = None
+
+    if len(dates) >= 2:
+        final_day, final_month, final_year = dates[0]
+        initial_day, initial_month, initial_year = dates[1]
+
+        period_end = _parse_date(
+            f"{final_day}/{final_month}/{final_year}"
+        )
+        period_start = _parse_date(
+            f"{initial_day}/{initial_month}/{initial_year}"
+        )
+
+    meter_difference = round(
+        (final_reading - initial_reading) * multiplier,
+        2,
+    )
+
+    return {
+        "previous_reading": initial_reading,
+        "current_reading": final_reading,
+        "multiplying_factor": multiplier,
+        "consumption_kwh": consumption,
+        "calculated_consumption_kwh": meter_difference,
+        "maximum_demand": maximum_demand,
+        "power_factor": power_factor,
+        "period_start": period_start,
+        "period_end": period_end,
+    }
 
 
 def parse_multi_month_log(text: str) -> list[ParsedReading]:
     """Parse typed logs containing one month and unit value per line."""
     readings: list[ParsedReading] = []
     line_re = re.compile(
-        rf"{MONTH_RE}[\s,\-/']*(\d{{2,4}})?", re.IGNORECASE
+        rf"{MONTH_RE}[\s,\-/']*(\d{{2,4}})?",
+        re.IGNORECASE,
     )
 
     for raw in text.splitlines():
@@ -250,9 +332,18 @@ def parse_multi_month_log(text: str) -> list[ParsedReading]:
         amount, _ = _first_number(AMOUNT_PATTERNS, rest, 1, 500000)
         month_text = match.group(1).lower()
         month = MONTHS.get(month_text[:3]) or 1
-        year = _year(match.group(2)) if match.group(2) else date.today().year
+        year = (
+            _year(match.group(2))
+            if match.group(2)
+            else date.today().year
+        )
 
-        next_month = date(year + (month == 12), month % 12 + 1, 1)
+        next_month = date(
+            year + (month == 12),
+            month % 12 + 1,
+            1,
+        )
+
         readings.append(
             ParsedReading(
                 period_end=(next_month - timedelta(days=1)).isoformat(),
@@ -268,50 +359,86 @@ def parse_multi_month_log(text: str) -> list[ParsedReading]:
 
 
 def parse_single_bill(text: str, source: str = "ocr") -> ParsedReading:
-    """Extract the core fields required by the existing trend model."""
+    """Extract core bill fields, including TNPDCL tabular readings."""
     text_lower = text.lower()
     notes: list[str] = []
 
-    previous, _ = _first_number([PREV_READING], text, 0, 10_000_000)
-    current, _ = _first_number([CURR_READING], text, 0, 10_000_000)
-    units, units_index = _first_number(UNITS_PATTERNS, text, 1, 20000)
-    confidence = {0: 0.9, 1: 0.55}.get(units_index, 0.0)
+    tnpdcl = _parse_tnpdcl_meter_table(text)
 
-    if previous is not None and current is not None and current >= previous:
-        difference = current - previous
-        if units is None or abs(difference - units) / max(units, 1) > 0.05:
-            if units is not None:
-                notes.append(
-                    f"Units field ({units:g}) differs from meter difference "
-                    f"({difference:g}); using meter difference."
-                )
-            units = difference
-        confidence = 0.95
+    if tnpdcl:
+        previous = tnpdcl["previous_reading"]
+        current = tnpdcl["current_reading"]
+        units = tnpdcl["consumption_kwh"]
+        meter_difference = tnpdcl["calculated_consumption_kwh"]
 
-    amount, _ = _first_number(AMOUNT_PATTERNS, text, 1, 500000)
+        if abs(units - meter_difference) > max(2, units * 0.02):
+            notes.append(
+                f"Recorded consumption ({units:g}) differs from "
+                f"meter difference ({meter_difference:g}); "
+                "using the meter difference."
+            )
+            units = meter_difference
+
+        confidence = 0.98
+        period_start = tnpdcl["period_start"]
+        period_end = tnpdcl["period_end"]
+
+    else:
+        previous, _ = _first_number(
+            [PREV_READING], text, 0, 10_000_000
+        )
+        current, _ = _first_number(
+            [CURR_READING], text, 0, 10_000_000
+        )
+        units, units_index = _first_number(
+            UNITS_PATTERNS, text, 1, 20000
+        )
+        confidence = {0: 0.9, 1: 0.55}.get(units_index, 0.0)
+
+        if previous is not None and current is not None and current >= previous:
+            difference = current - previous
+            if units is None or abs(difference - units) / max(units, 1) > 0.05:
+                if units is not None:
+                    notes.append(
+                        f"Units field ({units:g}) differs from meter "
+                        f"difference ({difference:g}); using meter difference."
+                    )
+                units = difference
+            confidence = 0.95
+
+        period_start, period_end = _period_from_text(text)
+
+    amount, _ = _first_number(
+        AMOUNT_PATTERNS, text, 1, 500000
+    )
+
     if amount is not None and units is not None and amount == units:
         amount = None
 
     period_days = _default_period_days(text_lower)
-    period_start, period_end = _period_from_text(text)
-    dates = sorted(set(_parse_dates(text)))
 
-    if period_end:
+    if period_start and period_end:
+        start_date = date.fromisoformat(period_start)
         end_date = date.fromisoformat(period_end)
-        if period_start:
-            start_date = date.fromisoformat(period_start)
-            period_days = (end_date - start_date).days
-    elif dates:
-        period_end = dates[-1].isoformat()
-        if len(dates) >= 2:
-            span = (dates[-1] - dates[-2]).days
-            if 20 <= span <= 92:
-                period_days = span
+        period_days = (end_date - start_date).days
+
     else:
-        notes.append("No bill date found — please set the billing date.")
+        dates = sorted(set(_parse_dates(text)))
+        if dates:
+            period_end = dates[-1].isoformat()
+            if len(dates) >= 2:
+                span = (dates[-1] - dates[-2]).days
+                if 20 <= span <= 92:
+                    period_days = span
+        else:
+            notes.append(
+                "No bill date found — please set the billing date."
+            )
 
     if units is None:
-        notes.append("Couldn't find units consumed — please type it in.")
+        notes.append(
+            "Couldn't find units consumed — please type it in."
+        )
 
     return ParsedReading(
         period_end=period_end,
@@ -349,11 +476,7 @@ def parse_bill_text(
 
 
 def parse_invoice_text(text: str) -> dict[str, Any]:
-    """Extract a detailed TNPDCL-style invoice into a structured dictionary.
-
-    This function deliberately keeps absent values as None. It does not
-    calculate tariff, subsidy eligibility, or a forecast.
-    """
+    """Extract a detailed TNPDCL-style invoice into a structured dictionary."""
     text = _normalise(text)
     period_start, period_end = _period_from_text(text)
 
@@ -364,6 +487,7 @@ def parse_invoice_text(text: str) -> dict[str, Any]:
             r"Date\s*of\s*Invoice\s*[:\-]?\s*(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})",
         ],
     )
+
     due_date = _find_value(
         text,
         [
@@ -372,40 +496,66 @@ def parse_invoice_text(text: str) -> dict[str, Any]:
         ],
     )
 
-    previous = _find_number(
-        text,
-        [
-            rf"(?:Initial|Previous)\s*(?:Meter\s*)?Reading\s*[:\-]?\s*{NUM}",
-        ],
+    tnpdcl = _parse_tnpdcl_meter_table(text)
+
+    previous = (
+        tnpdcl["previous_reading"]
+        if tnpdcl else _find_number(
+            text,
+            [
+                rf"(?:Initial|Previous)\s*(?:Meter\s*)?Reading\s*[:\-]?\s*{NUM}",
+            ],
+        )
     )
-    current = _find_number(
-        text,
-        [
-            rf"(?:Final|Present|Current)\s*(?:Meter\s*)?Reading\s*[:\-]?\s*{NUM}",
-        ],
+
+    current = (
+        tnpdcl["current_reading"]
+        if tnpdcl else _find_number(
+            text,
+            [
+                rf"(?:Final|Present|Current)\s*(?:Meter\s*)?Reading\s*[:\-]?\s*{NUM}",
+            ],
+        )
     )
-    multiplier = _find_number(
-        text,
-        [
-            rf"(?:MF|Multiplying\s*Factor)\s*[:\-]?\s*{NUM}",
-        ],
+
+    multiplier = (
+        tnpdcl["multiplying_factor"]
+        if tnpdcl else _find_number(
+            text,
+            [
+                rf"(?:MF|Multiplying\s*Factor)\s*[:\-]?\s*{NUM}",
+            ],
+        )
     )
-    units = _find_number(
-        text,
-        [
-            rf"Consumption\s*(?:after\s*MF(?:\s*&\s*DT\s*Loss)?)?\s*[:\-]?\s*{NUM}",
-            rf"Units?\s*Consumed\s*[:\-]?\s*{NUM}",
-        ],
+
+    units = (
+        tnpdcl["consumption_kwh"]
+        if tnpdcl else _find_number(
+            text,
+            [
+                rf"Consumption\s*(?:after\s*MF(?:\s*&\s*DT\s*Loss)?)?\s*[:\-]?\s*{NUM}",
+                rf"Units?\s*Consumed\s*[:\-]?\s*{NUM}",
+            ],
+        )
     )
 
     meter_difference = None
-    if previous is not None and current is not None:
+    if tnpdcl:
+        meter_difference = tnpdcl["calculated_consumption_kwh"]
+    elif previous is not None and current is not None:
         meter_difference = round(
-            (current - previous) * (multiplier if multiplier is not None else 1),
+            (current - previous) * (
+                multiplier if multiplier is not None else 1
+            ),
             2,
         )
 
+    if tnpdcl:
+        period_start = tnpdcl["period_start"] or period_start
+        period_end = tnpdcl["period_end"] or period_end
+
     validation_notes: list[str] = []
+
     if units is not None and meter_difference is not None:
         if abs(units - meter_difference) > max(2, units * 0.02):
             validation_notes.append(
@@ -573,13 +723,23 @@ def parse_invoice_text(text: str) -> dict[str, Any]:
             "multiplying_factor": multiplier,
             "consumption_kwh": units,
             "calculated_consumption_kwh": meter_difference,
-            "maximum_demand": _find_number(
-                text,
-                [rf"Max(?:imum)?\s*Demand\s*(?:Recorded)?\s*[:\-]?\s*{NUM}"],
+            "maximum_demand": (
+                tnpdcl["maximum_demand"]
+                if tnpdcl else _find_number(
+                    text,
+                    [
+                        rf"Max(?:imum)?\s*Demand\s*(?:Recorded)?\s*[:\-]?\s*{NUM}"
+                    ],
+                )
             ),
-            "power_factor": _find_number(
-                text,
-                [rf"Power\s*Factor\s*(?:Recorded)?\s*[:\-]?\s*{NUM}"],
+            "power_factor": (
+                tnpdcl["power_factor"]
+                if tnpdcl else _find_number(
+                    text,
+                    [
+                        rf"Power\s*Factor\s*(?:Recorded)?\s*[:\-]?\s*{NUM}"
+                    ],
+                )
             ),
         },
         "charges": charges,

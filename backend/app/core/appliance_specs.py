@@ -1,15 +1,9 @@
 
 """Per-appliance specification schema and spec-driven wattage estimation.
 
-Rather than one flat wattage per appliance category, this lets a user
-describe the actual model they own — AC tonnage and BEE star rating,
-refrigerator capacity, washing machine type, etc. — and computes an
-effective wattage from that, closer to what a real energy audit would use.
-
-BEE (Bureau of Energy Efficiency) star ratings are India's standard
-appliance efficiency labels; the multipliers below are approximate typical
-ranges for planning purposes, not certified BEE test figures for a specific
-model — a real product would pull the exact label data per model number.
+Users can describe the appliances they actually own. Specification-based
+wattage calculations are approximate planning estimates, not certified
+figures for a specific product model.
 """
 
 from dataclasses import dataclass, field
@@ -29,8 +23,11 @@ class SpecField:
 
 
 # BEE star rating -> relative efficiency multiplier vs a 3-star baseline.
-# Each additional star is roughly an 8-10% efficiency gain in practice.
-STAR_RATING_MULTIPLIER = {3: 1.0, 4: 0.90, 5: 0.80}
+STAR_RATING_MULTIPLIER = {
+    3: 1.0,
+    4: 0.90,
+    5: 0.80,
+}
 
 
 APPLIANCE_SPECS: dict[str, list[SpecField]] = {
@@ -59,12 +56,13 @@ APPLIANCE_SPECS: dict[str, list[SpecField]] = {
             True,
         ),
     ],
+
     "refrigerator": [
         SpecField(
             "capacity_liters",
             "Capacity",
-            "select",
-            [190, 250, 340, 450],
+            "number",
+            [],
             250,
             "L",
         ),
@@ -77,6 +75,7 @@ APPLIANCE_SPECS: dict[str, list[SpecField]] = {
             "Star",
         ),
     ],
+
     "washing_machine": [
         SpecField(
             "capacity_kg",
@@ -94,6 +93,7 @@ APPLIANCE_SPECS: dict[str, list[SpecField]] = {
             "top_load",
         ),
     ],
+
     "water_heater": [
         SpecField(
             "capacity_liters",
@@ -104,6 +104,7 @@ APPLIANCE_SPECS: dict[str, list[SpecField]] = {
             "L",
         ),
     ],
+
     "fan": [
         SpecField(
             "motor_type",
@@ -113,16 +114,18 @@ APPLIANCE_SPECS: dict[str, list[SpecField]] = {
             "standard",
         ),
     ],
+
     "television": [
         SpecField(
             "screen_size_inches",
             "Screen size",
-            "select",
-            [32, 43, 55],
-            32,
+            "number",
+            [],
+            43,
             "in",
         ),
     ],
+
     "lighting": [
         SpecField(
             "light_type",
@@ -144,18 +147,19 @@ APPLIANCE_SPECS: dict[str, list[SpecField]] = {
 
 
 def get_specs_schema() -> dict[str, list[dict]]:
-    """JSON-friendly version of APPLIANCE_SPECS for the /appliances endpoint."""
+    """Return a JSON-friendly version of the appliance specification schema."""
+
     return {
         category: [
             {
-                "key": f.key,
-                "label": f.label,
-                "type": f.type,
-                "options": f.options,
-                "default": f.default,
-                "unit": f.unit,
+                "key": field.key,
+                "label": field.label,
+                "type": field.type,
+                "options": field.options,
+                "default": field.default,
+                "unit": field.unit,
             }
-            for f in fields
+            for field in fields
         ]
         for category, fields in APPLIANCE_SPECS.items()
     }
@@ -166,17 +170,14 @@ def compute_effective_watts(
     base_watts: float,
     specs: dict[str, Any],
 ) -> float:
-    """
-    Adjust category baseline wattage using user-supplied specifications.
-
-    Lighting uses the manually entered wattage per light.
-    Other categories retain their existing spec-driven calculations.
-    """
+    """Calculate approximate effective wattage using appliance specifications."""
 
     if category == "lighting":
         watts = float(specs.get("wattage", 9))
+
         if watts <= 0:
             raise ValueError("Lighting wattage must be greater than zero.")
+
         return watts
 
     if not specs:
@@ -188,6 +189,7 @@ def compute_effective_watts(
         inverter = bool(specs.get("inverter", True))
 
         watts_per_ton = 1200.0
+
         watts = (
             watts_per_ton
             * capacity_ton
@@ -203,13 +205,15 @@ def compute_effective_watts(
         capacity_liters = float(specs.get("capacity_liters", 250))
         star = int(specs.get("star_rating", 3))
 
-        watts = (
+        if capacity_liters <= 0:
+            raise ValueError(
+                "Refrigerator capacity must be greater than zero.")
+
+        return (
             0.5
             * capacity_liters
             * STAR_RATING_MULTIPLIER.get(star, 1.0)
         )
-
-        return watts
 
     if category == "washing_machine":
         capacity_kg = float(specs.get("capacity_kg", 7))
@@ -224,16 +228,17 @@ def compute_effective_watts(
 
     if category == "water_heater":
         capacity_liters = float(specs.get("capacity_liters", 15))
-
         return 1500 + 15 * capacity_liters
 
     if category == "fan":
         motor_type = specs.get("motor_type", "standard")
-
         return 35.0 if motor_type == "bldc_5star" else base_watts
 
     if category == "television":
-        screen_size = float(specs.get("screen_size_inches", 32))
+        screen_size = float(specs.get("screen_size_inches", 43))
+
+        if screen_size <= 0:
+            raise ValueError("TV screen size must be greater than zero.")
 
         return 1.5 * screen_size + 30
 

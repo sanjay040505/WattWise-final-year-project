@@ -38,13 +38,23 @@ function defaultSpecs(appliance: ApplianceCatalogEntry): ApplianceSpecs {
   return specs;
 }
 
+function defaultUsageHours(appliance: ApplianceCatalogEntry): number {
+  // Appliances with a fixed min/max range must use that exact duration.
+  // Example: refrigerators operate continuously for 24 hours per day.
+  if (appliance.min_hours === appliance.max_hours) {
+    return appliance.min_hours;
+  }
+
+  return Math.min(4, appliance.max_hours);
+}
+
 function createCatalogConfiguration(
   appliance: ApplianceCatalogEntry
 ): SelectedConfiguration {
   return {
     configuration_id: createConfigurationId(),
     quantity: 1,
-    hours: Math.min(4, appliance.max_hours),
+    hours: defaultUsageHours(appliance),
     specs: defaultSpecs(appliance),
   };
 }
@@ -58,6 +68,54 @@ function createCustomConfiguration(): SelectedConfiguration {
     custom_name: "",
     custom_watts: undefined,
   };
+}
+
+function getApiError(error: unknown): string {
+  const apiError = error as {
+    response?: {
+      data?: {
+        detail?: unknown;
+        message?: unknown;
+      };
+    };
+    message?: string;
+  };
+
+  const detail =
+    apiError?.response?.data?.detail ??
+    apiError?.response?.data?.message;
+
+  if (typeof detail === "string") {
+    return detail;
+  }
+
+  if (Array.isArray(detail)) {
+    return detail
+      .map((item) => {
+        if (typeof item === "string") return item;
+
+        if (item && typeof item === "object") {
+          const entry = item as {
+            msg?: string;
+            loc?: (string | number)[];
+          };
+
+          const location = entry.loc?.join(" → ");
+          return location
+            ? `${location}: ${entry.msg ?? "Invalid value"}`
+            : entry.msg ?? "Invalid input";
+        }
+
+        return String(item);
+      })
+      .join(" | ");
+  }
+
+  if (typeof apiError?.message === "string") {
+    return apiError.message;
+  }
+
+  return "Something went wrong generating the plan. Check the backend logs.";
 }
 
 export function Plan() {
@@ -100,7 +158,9 @@ export function Plan() {
       return;
     }
 
-    const appliance = catalog.find((item) => item.category === category);
+    const appliance = catalog.find(
+      (item) => item.category === category
+    );
 
     if (!appliance) return;
 
@@ -209,7 +269,6 @@ export function Plan() {
 
     for (const [category, configurations] of Object.entries(selected)) {
       for (const config of configurations) {
-        // Validate common configuration values.
         if (
           !Number.isFinite(config.quantity) ||
           config.quantity < 1 ||
@@ -258,7 +317,6 @@ export function Plan() {
             custom_watts: config.custom_watts,
           });
         } else {
-          // Validate manually entered lighting wattage.
           if (category === "lighting") {
             const lightingWatts = Number(config.specs.wattage);
 
@@ -269,6 +327,45 @@ export function Plan() {
             ) {
               setError(
                 "Please enter a valid lighting wattage between 1 and 50000 W."
+              );
+              return null;
+            }
+          }
+
+          if (category === "refrigerator") {
+            if (config.hours !== 24) {
+              setError(
+                "Refrigerator usage must be 24 hours per day."
+              );
+              return null;
+            }
+
+            const capacity = Number(config.specs.capacity_liters);
+
+            if (
+              !Number.isFinite(capacity) ||
+              capacity <= 0 ||
+              capacity > 2000
+            ) {
+              setError(
+                "Enter a valid refrigerator capacity between 1 and 2000 litres."
+              );
+              return null;
+            }
+          }
+
+          if (category === "television") {
+            const screenSize = Number(
+              config.specs.screen_size_inches
+            );
+
+            if (
+              !Number.isFinite(screenSize) ||
+              screenSize <= 0 ||
+              screenSize > 200
+            ) {
+              setError(
+                "Enter a valid TV screen size between 1 and 200 inches."
               );
               return null;
             }
@@ -323,10 +420,8 @@ export function Plan() {
 
       setPlan(result);
       setStep(2);
-    } catch {
-      setError(
-        "Something went wrong generating the plan. Check the backend logs."
-      );
+    } catch (error: unknown) {
+      setError(getApiError(error));
     } finally {
       setLoading(false);
     }

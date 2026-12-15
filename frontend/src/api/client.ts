@@ -39,8 +39,6 @@ export interface ApplianceInput {
   quantity: number;
   hours_per_day: number;
   specs: ApplianceSpecs;
-
-  // Used only for custom appliances
   custom_name?: string;
   custom_watts?: number;
 }
@@ -116,11 +114,91 @@ export interface ParsedReading {
   notes: string[];
 }
 
+export interface MeterReadings {
+  initial: number | null;
+  final: number | null;
+  multiplying_factor: number | null;
+  consumption_kwh: number | null;
+  calculated_consumption_kwh: number | null;
+  maximum_demand: number | null;
+  power_factor: number | null;
+}
+
+export interface InvoiceCharges {
+  energy_charges: number | null;
+  fixed_charges: number | null;
+  welding_surcharge: number | null;
+  excess_md_charges: number | null;
+  lpf_penalty: number | null;
+  network_charges: number | null;
+  electricity_tax: number | null;
+  tcs_tds: number | null;
+  other_charges: number | null;
+  asd_demand: number | null;
+  old_arrears: number | null;
+  advance_cc_adjustment: number | null;
+  refund_of_security_deposit: number | null;
+  round_off: number | null;
+}
+
+export interface SecurityDeposit {
+  opening_balance: number | null;
+  collected_during_year: number | null;
+  interest_credited: number | null;
+  refund_made: number | null;
+  collected_after_year_end: number | null;
+  closing_balance: number | null;
+  minimum_consumer_deposit: number | null;
+}
+
+export interface AdvanceCCAccount {
+  opening_balance: number | null;
+  collection_during_period: number | null;
+  interest_allowed: number | null;
+  adjusted_including_this_bill: number | null;
+  closing_balance: number | null;
+}
+
+export interface DetailedInvoice {
+  issuer: string | null;
+  consumer_name: string | null;
+  service_connection_number: string | null;
+  invoice_number: string | null;
+  invoice_date: string | null;
+  billing_month: string | null;
+  tariff: string | null;
+  sanctioned_load_kw: number | null;
+  distribution: string | null;
+  section: string | null;
+  circle: string | null;
+  phase: string | null;
+  consumer_address: string | null;
+  meter_number: string | null;
+  supply_type: string | null;
+  billing_cycle: string | null;
+  bill_period_start: string | null;
+  bill_period_end: string | null;
+  due_date: string | null;
+  solar_rts: string | null;
+  reverse_charge: string | null;
+  welding: string | null;
+  ct_type: string | null;
+  meter_readings: MeterReadings;
+  charges: InvoiceCharges;
+  government_subsidy: number | null;
+  net_payable_amount: number | null;
+  amount_in_words: string | null;
+  security_deposit: SecurityDeposit;
+  advance_cc_account: AdvanceCCAccount;
+  validation_notes: string[];
+}
+
 export interface BillUploadResult {
   filename: string;
   method: string;
   ocr_confidence: number | null;
   readings: ParsedReading[];
+  invoice: DetailedInvoice | null;
   raw_text_preview: string;
   error: string | null;
 }
@@ -135,7 +213,43 @@ export interface BillReadingInput {
   period_days: number;
   units_kwh: number;
   amount_inr: number | null;
+  bill_issued_date?: string | null;
 }
+
+// ------------------------------------------------------------------
+// Manual historical billing
+
+export interface ManualBillEntryInput {
+  period_start: string;
+  period_end: string;
+  units_kwh: number;
+  amount_inr: number;
+}
+
+export interface ManualBillHistoryRequest {
+  entries: ManualBillEntryInput[];
+  tariff_category?: string | null;
+}
+
+export interface ManualBillHistoryResponse {
+  readings: BillReadingInput[];
+  tariff_category: string | null;
+  entries_received: number;
+  message: string;
+}
+
+export async function submitManualBillHistory(
+  payload: ManualBillHistoryRequest
+): Promise<ManualBillHistoryResponse> {
+  const res = await api.post<ManualBillHistoryResponse>(
+    "/bills/manual-history",
+    payload
+  );
+  return res.data;
+}
+
+// ------------------------------------------------------------------
+// Historical trend and monthly forecast
 
 export interface MonthPoint {
   label: string;
@@ -173,6 +287,53 @@ export interface OptimalTarget {
   reason: string;
 }
 
+// ------------------------------------------------------------------
+// Historical tariff estimates
+
+export interface TariffEstimate {
+  period_start: string;
+  period_end: string;
+  bill_issued_date: string | null;
+  tariff_category: string;
+  tariff_schedule: string;
+  period_days: number;
+  consumption_kwh: number;
+  free_units: number;
+  chargeable_units: number;
+  commission_energy_charges_inr: number;
+  government_subsidy_inr: number;
+  estimated_consumer_energy_charges_inr: number;
+  confidence: string;
+  notes: string[];
+}
+
+// ------------------------------------------------------------------
+// Upcoming bi-monthly billing-cycle forecasts
+
+export interface BillingCycleForecast {
+  cycle_number: number;
+  period_start: string;
+  period_end: string;
+  period_days: number;
+  consumption_kwh: number;
+  lower_kwh: number;
+  upper_kwh: number;
+  tariff_category: string | null;
+  tariff_schedule: string | null;
+  free_units: number | null;
+  chargeable_units: number | null;
+  commission_energy_charges_inr: number | null;
+  government_subsidy_inr: number | null;
+  estimated_consumer_energy_charges_inr: number | null;
+  estimated_other_charges_inr: number | null;
+  estimated_total_payable_inr: number | null;
+  confidence: string;
+  notes: string[];
+}
+
+// ------------------------------------------------------------------
+// Bill analysis response
+
 export interface BillAnalysis {
   history: MonthPoint[];
   forecast: ForecastPoint[];
@@ -188,26 +349,36 @@ export interface BillAnalysis {
   billing_cycle_days: number;
   advice: AdviceCard[];
   optimal_target: OptimalTarget;
+  tariff_estimates: TariffEstimate[];
+  billing_cycle_forecast: BillingCycleForecast[];
   notes: string[];
 }
+
+// ------------------------------------------------------------------
+// Bill API functions
 
 export async function uploadBills(files: File[]): Promise<BillUploadResponse> {
   const form = new FormData();
   files.forEach((f) => form.append("files", f));
+
   const res = await api.post<BillUploadResponse>("/bills/upload", form, {
     timeout: 120_000,
   });
+
   return res.data;
 }
 
 export async function analyzeBills(
   readings: BillReadingInput[],
-  horizonMonths = 3
+  horizonMonths = 3,
+  tariffCategory?: string | null
 ): Promise<BillAnalysis> {
   const res = await api.post<BillAnalysis>("/bills/analyze", {
     readings,
     horizon_months: horizonMonths,
+    tariff_category: tariffCategory || null,
   });
+
   return res.data;
 }
 
@@ -286,6 +457,7 @@ export async function sendChat(
     { messages, context },
     { timeout: 120_000 }
   );
+
   return res.data;
 }
 

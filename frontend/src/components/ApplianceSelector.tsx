@@ -61,6 +61,9 @@ export function ApplianceSelector({
         const configurations = selected[appliance.category] ?? [];
         const isSelected = configurations.length > 0;
 
+        const hasFixedHours =
+          appliance.min_hours === appliance.max_hours;
+
         return (
           <div
             key={appliance.category}
@@ -70,7 +73,10 @@ export function ApplianceSelector({
               <ApplianceIcon category={appliance.category} />
 
               <div className="appliance-card-title">
-                <span className="appliance-label">{appliance.label}</span>
+                <span className="appliance-label">
+                  {appliance.label}
+                </span>
+
                 <span className="appliance-meta">
                   {appliance.avg_watts} W avg
                 </span>
@@ -90,7 +96,9 @@ export function ApplianceSelector({
                 <button
                   type="button"
                   className="remove-btn"
-                  onClick={() => onRemoveCategory(appliance.category)}
+                  onClick={() =>
+                    onRemoveCategory(appliance.category)
+                  }
                   aria-label={`Remove all ${appliance.label} configurations`}
                   title="Remove this category and all its configurations"
                 >
@@ -126,6 +134,7 @@ export function ApplianceSelector({
                 <div className="configuration-controls">
                   <label className="spec-field">
                     <span>Quantity</span>
+
                     <input
                       type="number"
                       min={1}
@@ -144,111 +153,135 @@ export function ApplianceSelector({
                     />
                   </label>
 
-                  <div className="appliance-hours">
-                    <input
-                      type="range"
-                      min={appliance.min_hours}
-                      max={appliance.max_hours}
-                      step={0.5}
-                      value={config.hours}
-                      onChange={(e) =>
-                        onHoursChange(
-                          appliance.category,
-                          config.configuration_id,
-                          Number(e.target.value)
-                        )
-                      }
-                    />
-                    <span className="hours-value">
-                      {config.hours} hrs/day
-                    </span>
-                  </div>
+                  {hasFixedHours ? (
+                    <div className="appliance-hours fixed-hours">
+                      <span className="hours-value">
+                        <strong>{appliance.min_hours} hrs/day</strong>
+                        {" · Fixed usage"}
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="appliance-hours">
+                      <input
+                        type="range"
+                        min={appliance.min_hours}
+                        max={appliance.max_hours}
+                        step={0.5}
+                        value={config.hours}
+                        onChange={(e) =>
+                          onHoursChange(
+                            appliance.category,
+                            config.configuration_id,
+                            Number(e.target.value)
+                          )
+                        }
+                      />
+
+                      <span className="hours-value">
+                        {config.hours} hrs/day
+                      </span>
+                    </div>
+                  )}
                 </div>
 
                 {appliance.specs.length > 0 && (
                   <div className="spec-fields">
-                    {appliance.specs.map((field) => (
-                      <label className="spec-field" key={field.key}>
-                        <span>
-                          {field.label}
-                          {field.type === "number" && field.unit
-                            ? ` (${field.unit})`
-                            : ""}
-                        </span>
+                    {appliance.specs.map((field) => {
+                      const isManualDimension =
+                        (appliance.category === "television" &&
+                          field.key === "screen_size_inches") ||
+                        (appliance.category === "refrigerator" &&
+                          field.key === "capacity_liters");
 
-                        {field.type === "boolean" ? (
-                          <select
-                            value={String(
-                              config.specs[field.key] ?? field.default
-                            )}
-                            onChange={(e) =>
-                              onSpecChange(
-                                appliance.category,
-                                config.configuration_id,
-                                field.key,
-                                e.target.value === "true"
-                              )
-                            }
-                          >
-                            <option value="true">Yes</option>
-                            <option value="false">No</option>
-                          </select>
-                        ) : field.type === "number" ? (
-                          <input
-                            type="number"
-                            min={1}
-                            max={50000}
-                            step={1}
-                            value={Number(
-                              config.specs[field.key] ?? field.default
-                            )}
-                            onChange={(e) =>
-                              onSpecChange(
-                                appliance.category,
-                                config.configuration_id,
-                                field.key,
-                                Math.max(
-                                  0,
-                                  Math.min(
-                                    50000,
-                                    Number(e.target.value) || 0
-                                  )
+                      return (
+                        <label className="spec-field" key={field.key}>
+                          <span>
+                            {field.label}
+                            {field.unit ? ` (${field.unit})` : ""}
+                          </span>
+
+                          {field.type === "boolean" ? (
+                            <select
+                              value={String(
+                                config.specs[field.key] ?? field.default
+                              )}
+                              onChange={(e) =>
+                                onSpecChange(
+                                  appliance.category,
+                                  config.configuration_id,
+                                  field.key,
+                                  e.target.value === "true"
                                 )
-                              )
-                            }
-                          />
-                        ) : (
-                          <select
-                            value={String(
-                              config.specs[field.key] ?? field.default
-                            )}
-                            onChange={(e) => {
-                              const raw = e.target.value;
-                              const numeric = Number(raw);
+                              }
+                            >
+                              <option value="true">Yes</option>
+                              <option value="false">No</option>
+                            </select>
+                          ) : field.type === "number" ? (
+                            <input
+                              type="number"
+                              min={1}
+                              max={
+                                appliance.category === "television"
+                                  ? 200
+                                  : appliance.category === "refrigerator"
+                                    ? 2000
+                                    : 50000
+                              }
+                              step={1}
+                              placeholder={
+                                isManualDimension
+                                  ? `Enter ${field.label.toLowerCase()}`
+                                  : "Enter value"
+                              }
+                              value={String(
+                                config.specs[field.key] ?? field.default
+                              )}
+                              onChange={(e) =>
+                                onSpecChange(
+                                  appliance.category,
+                                  config.configuration_id,
+                                  field.key,
+                                  e.target.value === ""
+                                    ? 0
+                                    : Number(e.target.value)
+                                )
+                              }
+                            />
+                          ) : (
+                            <select
+                              value={String(
+                                config.specs[field.key] ?? field.default
+                              )}
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                const numeric = Number(raw);
 
-                              onSpecChange(
-                                appliance.category,
-                                config.configuration_id,
-                                field.key,
-                                raw.trim() !== "" && !Number.isNaN(numeric)
-                                  ? numeric
-                                  : raw
-                              );
-                            }}
-                          >
-                            {field.options.map((option) => (
-                              <option
-                                key={String(option)}
-                                value={String(option)}
-                              >
-                                {String(option).replace(/_/g, " ")}
-                                {field.unit ? ` ${field.unit}` : ""}
-                              </option>
-                            ))}
-                          </select>
-                        )}
-                      </label>
-                    ))}
+                                onSpecChange(
+                                  appliance.category,
+                                  config.configuration_id,
+                                  field.key,
+                                  raw.trim() !== "" &&
+                                    !Number.isNaN(numeric)
+                                    ? numeric
+                                    : raw
+                                );
+                              }}
+                            >
+                              {field.options.map((option) => (
+                                <option
+                                  key={String(option)}
+                                  value={String(option)}
+                                >
+                                  {String(option).replace(/_/g, " ")}
+                                  {field.unit ? ` ${field.unit}` : ""}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                        </label>
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -257,7 +290,9 @@ export function ApplianceSelector({
             <button
               type="button"
               className="secondary"
-              onClick={() => onAddConfiguration(appliance.category)}
+              onClick={() =>
+                onAddConfiguration(appliance.category)
+              }
             >
               + Add {appliance.label} configuration
             </button>
@@ -267,14 +302,17 @@ export function ApplianceSelector({
 
       {/* Custom appliances */}
       <div
-        className={`appliance-card ${customAppliances.length ? "active" : ""}`}
+        className={`appliance-card ${customAppliances.length ? "active" : ""
+          }`}
       >
         <div className="appliance-card-header">
           <ApplianceIcon category="other" />
 
           <div className="appliance-card-title">
             <span className="appliance-label">Others</span>
-            <span className="appliance-meta">Custom appliances</span>
+            <span className="appliance-meta">
+              Custom appliances
+            </span>
           </div>
 
           {customAppliances.length > 0 && (
@@ -313,6 +351,7 @@ export function ApplianceSelector({
             <div className="spec-fields">
               <label className="spec-field">
                 <span>Appliance name</span>
+
                 <input
                   type="text"
                   placeholder="e.g. Iron Box"
@@ -329,6 +368,7 @@ export function ApplianceSelector({
 
               <label className="spec-field">
                 <span>Power (Watts)</span>
+
                 <input
                   type="number"
                   min={1}
@@ -349,6 +389,7 @@ export function ApplianceSelector({
 
               <label className="spec-field">
                 <span>Quantity</span>
+
                 <input
                   type="number"
                   min={1}
@@ -358,7 +399,10 @@ export function ApplianceSelector({
                     onQuantityChange(
                       "other",
                       config.configuration_id,
-                      Math.max(1, Math.min(100, Number(e.target.value) || 1))
+                      Math.max(
+                        1,
+                        Math.min(100, Number(e.target.value) || 1)
+                      )
                     )
                   }
                 />
@@ -380,6 +424,7 @@ export function ApplianceSelector({
                   )
                 }
               />
+
               <span className="hours-value">
                 {config.hours} hrs/day
               </span>
